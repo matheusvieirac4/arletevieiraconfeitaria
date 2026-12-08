@@ -100,6 +100,20 @@ if ($acao === 'especial_salvar' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
+// ---- Troca de feriado de uma pessoa (trabalha no feriado, folga em outro dia) ----
+if ($acao === 'troca_salvar' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $colab   = (int) ($_POST['colaborador_id'] ?? 0);
+    $feriado = (string) ($_POST['feriado'] ?? '');
+    $folga   = (string) ($_POST['folga'] ?? '');
+    $ano     = (int) (substr($feriado, 0, 4) ?: date('Y'));
+    try {
+        ponto_troca_feriado($pdo, $colab, $feriado, $folga);
+        ponto_redirect('success', 'Troca registrada: o feriado vira dia normal e a folga não conta falta.', 'ponto_feriados.php?ano=' . $ano);
+    } catch (\Throwable $e) {
+        ponto_redirect('danger', 'Falha: ' . $e->getMessage(), 'ponto_feriados.php?ano=' . $ano);
+    }
+}
+
 // ---- Feriados / folgas: excluir ----
 if ($acao === 'especial_excluir') {
     $eid = (int) ($_GET['id'] ?? 0);

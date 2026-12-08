@@ -72,7 +72,7 @@ try {
             id             INT AUTO_INCREMENT PRIMARY KEY,
             data           DATE NOT NULL,
             colaborador_id INT NULL,   -- NULL = vale para todos
-            tipo           ENUM('feriado','folga','abono') NOT NULL DEFAULT 'feriado',
+            tipo           ENUM('feriado','folga','abono','troca') NOT NULL DEFAULT 'feriado',
             descricao      VARCHAR(160) NULL,
             criado_em      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             INDEX (data),
@@ -82,6 +82,19 @@ try {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     ");
     $log[] = 'OK  tabela ponto_dias_especiais';
+
+    // Migração: tipo 'troca' (feriado trocado = dia normal p/ aquela pessoa).
+    try {
+        $col = $pdo->query("SHOW COLUMNS FROM ponto_dias_especiais LIKE 'tipo'")->fetch(PDO::FETCH_ASSOC);
+        if ($col && strpos((string) $col['Type'], "'troca'") === false) {
+            $pdo->exec("ALTER TABLE ponto_dias_especiais MODIFY tipo ENUM('feriado','folga','abono','troca') NOT NULL DEFAULT 'feriado'");
+            $log[] = 'OK  enum dias especiais: troca adicionado';
+        } else {
+            $log[] = '..  enum dias especiais já tem troca';
+        }
+    } catch (\Throwable $e) {
+        $log[] = 'ERRO ao migrar tipo de dia especial: ' . $e->getMessage();
+    }
 
     // Migração: adiciona o tipo 'colaborador' ao enum (se a tabela é antiga).
     try {

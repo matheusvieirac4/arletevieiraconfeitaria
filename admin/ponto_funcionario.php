@@ -76,6 +76,15 @@ require __DIR__ . '/_header.php';
             <?php endforeach; ?>
         </div>
 
+        <?php if ($temMeta && ($duplo = ponto_alerta_duplo($resumo))):
+            $fmt = function ($ds) { return implode(', ', array_map(function ($d) { return date('d/m', strtotime($d)); }, $ds)); }; ?>
+            <div class="alert alert-warning">
+                <strong>Atenção — possível pagamento em dobro.</strong>
+                Feriado trabalhado em <?= $fmt($duplo['feriados']) ?> está sendo pago inteiro como hora extra, e há folga pessoal em <?= $fmt($duplo['folgas']) ?>.
+                Se a folga é a reposição desse feriado, registre em <a href="ponto_feriados.php?ano=<?= $ano ?>">Feriados e folgas → Trocar feriado</a>.
+            </div>
+        <?php endif; ?>
+
         <div class="row g-4">
             <!-- Espelho de ponto -->
             <div class="col-lg-8">
@@ -108,8 +117,8 @@ require __DIR__ . '/_header.php';
                                     <td>
                                         <?php if (!empty($dia['especial'])):
                                             $esp = $dia['especial'];
-                                            $ic = ['feriado' => '🎉', 'folga' => '🌴', 'abono' => '📝'][$esp['tipo']] ?? '•'; ?>
-                                            <span class="badge bg-info me-1" title="<?= htmlspecialchars((string) $esp['descricao']) ?>"><?= $ic ?> <?= htmlspecialchars($esp['descricao'] ?: ucfirst($esp['tipo'])) ?></span>
+                                            $ic = ['feriado' => '🎉', 'folga' => '🌴', 'abono' => '📝', 'troca' => '🔁'][$esp['tipo']] ?? '•'; ?>
+                                            <span class="badge <?= $esp['tipo'] === 'troca' ? 'bg-warning text-dark' : 'bg-info' ?> me-1" title="<?= htmlspecialchars((string) $esp['descricao']) ?>"><?= $ic ?> <?= htmlspecialchars($esp['descricao'] ?: ucfirst($esp['tipo'])) ?></span>
                                         <?php endif; ?>
                                         <?php if (!$dia['batidas']): ?>
                                             <span class="text-muted small"><?= $dia['falta_dia'] ? 'falta' : (($dia['futuro'] || !empty($dia['especial'])) ? '' : '—') ?></span>
@@ -126,9 +135,15 @@ require __DIR__ . '/_header.php';
                                     </td>
                                     <td class="text-end"><?= $dia['trabalhado_min'] > 0 ? ponto_hm($dia['trabalhado_min']) : '' ?></td>
                                     <td class="text-end text-muted"><?= $dia['esperado_min'] > 0 ? ponto_hm($dia['esperado_min']) : '' ?></td>
-                                    <?php $bancoDia = $dia['extra_min'] - $dia['falta_min']; // já com tolerância aplicada ?>
-                                    <td class="text-end <?= $dia['fechado'] && $bancoDia < 0 && $dia['esperado_min'] > 0 ? 'text-danger' : ($dia['fechado'] && $bancoDia > 0 ? 'text-success' : '') ?>">
-                                        <?php if ($temMeta && $dia['fechado'] && $dia['esperado_min'] > 0 && ($dia['batidas'] || $dia['falta_dia'])): echo $bancoDia != 0 ? (($bancoDia > 0 ? '+' : '') . ponto_hm($bancoDia)) : '—'; elseif ($dia['ehHoje']): ?><span class="badge bg-primary">hoje</span><?php endif; ?>
+                                    <?php
+                                    // Saldo que entra no pagamento (já com tolerância). Dias sem jornada
+                                    // esperada (feriado/folga trabalhados) também aparecem: tudo vira extra.
+                                    $bancoDia = $dia['extra_min'] - ($dia['falta_dia'] ? $dia['esperado_min'] : $dia['falta_min']);
+                                    $mostraSaldo = $temMeta && $dia['fechado'] && (
+                                        $dia['esperado_min'] > 0 ? ($dia['batidas'] || $dia['falta_dia']) : $bancoDia != 0);
+                                    ?>
+                                    <td class="text-end <?= $dia['fechado'] && $bancoDia < 0 ? 'text-danger' : ($dia['fechado'] && $bancoDia > 0 ? 'text-success' : '') ?>">
+                                        <?php if ($mostraSaldo): echo $bancoDia != 0 ? (($bancoDia > 0 ? '+' : '') . ponto_hm($bancoDia)) : '—'; elseif ($dia['ehHoje']): ?><span class="badge bg-primary">hoje</span><?php endif; ?>
                                     </td>
                                     <td class="text-end">
                                         <button type="button" class="btn btn-link btn-sm p-0 js-add-batida"

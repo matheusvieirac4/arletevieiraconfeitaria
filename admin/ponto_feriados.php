@@ -23,7 +23,9 @@ $page_title = 'Feriados e folgas';
 $active = 'ponto';
 require __DIR__ . '/_header.php';
 
-$rotulo = ['feriado' => ['🎉', 'Feriado', 'info'], 'folga' => ['🌴', 'Folga', 'success'], 'abono' => ['📝', 'Abono', 'secondary']];
+$rotulo = ['feriado' => ['🎉', 'Feriado', 'info'], 'folga' => ['🌴', 'Folga', 'success'], 'abono' => ['📝', 'Abono', 'secondary'],
+           'troca' => ['🔁', 'Feriado trocado (dia normal)', 'warning text-dark']];
+$feriadosAno = array_values(array_filter($lista, function ($e) { return $e['tipo'] === 'feriado' && $e['colaborador_id'] === null; }));
 ?>
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
             <h1 class="mb-0">Feriados e folgas</h1>
@@ -71,7 +73,42 @@ $rotulo = ['feriado' => ['🎉', 'Feriado', 'info'], 'folga' => ['🌴', 'Folga'
                             </div>
                             <button class="btn btn-primary w-100">Adicionar</button>
                         </form>
-                        <p class="text-muted small mt-3 mb-0">Nesses dias a jornada esperada vira <strong>0h</strong> (não conta falta). Se a pessoa <strong>trabalhar</strong> num feriado/folga, as horas entram no <strong>banco de horas</strong> (saldo) para você liberar outra folga depois.</p>
+                        <p class="text-muted small mt-3 mb-0">Nesses dias a jornada esperada vira <strong>0h</strong> (não conta falta). Se a pessoa <strong>trabalhar</strong> num feriado/folga, <strong>todas</strong> as horas viram hora extra. Se ela vai folgar em outro dia no lugar do feriado, use <strong>Trocar feriado</strong> ao lado — não lance só uma folga, senão o feriado é pago duas vezes.</p>
+                    </div>
+                </div>
+
+                <div class="card mt-4">
+                    <div class="card-header fw-semibold">🔁 Trocar feriado de uma pessoa</div>
+                    <div class="card-body">
+                        <form method="post" action="controller_ponto.php?acao=troca_salvar" class="js-confirm-form"
+                              data-msg="Registrar a troca? O feriado vira dia normal para essa pessoa e ela folga na data escolhida.">
+                            <div class="mb-3">
+                                <label class="form-label">Pessoa</label>
+                                <select name="colaborador_id" class="form-select" required>
+                                    <option value="">— escolha —</option>
+                                    <?php foreach ($pessoas as $p): ?>
+                                        <option value="<?= (int) $p['id'] ?>"><?= htmlspecialchars($p['nome']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div class="row g-2 mb-3">
+                                <div class="col-7">
+                                    <label class="form-label">Feriado em que trabalhou</label>
+                                    <select name="feriado" class="form-select" required>
+                                        <option value="">— escolha —</option>
+                                        <?php foreach ($feriadosAno as $f): ?>
+                                            <option value="<?= $f['data'] ?>"><?= date('d/m', strtotime($f['data'])) ?> · <?= htmlspecialchars((string) $f['descricao']) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+                                <div class="col-5">
+                                    <label class="form-label">Folga no dia</label>
+                                    <input type="date" name="folga" class="form-control" required>
+                                </div>
+                            </div>
+                            <button class="btn btn-warning w-100">Registrar troca</button>
+                        </form>
+                        <p class="text-muted small mt-3 mb-0">No feriado ela cumpre a jornada normal do dia: só o que <strong>passar da jornada</strong> vira hora extra (como em qualquer dia). Na folga, não conta falta. Se já existir uma folga dela nesse dia, ela é aproveitada.</p>
                     </div>
                 </div>
             </div>
@@ -97,7 +134,7 @@ $rotulo = ['feriado' => ['🎉', 'Feriado', 'info'], 'folga' => ['🌴', 'Folga'
                                         <td class="text-muted small"><?= htmlspecialchars((string) $e['descricao']) ?></td>
                                         <td class="text-end">
                                             <a href="controller_ponto.php?acao=especial_excluir&id=<?= (int) $e['id'] ?>&ano=<?= $ano ?>"
-                                               class="btn btn-outline-danger btn-sm js-confirm" data-msg="Remover <?= htmlspecialchars(($r[1] . ' ' . date('d/m', $dt)), ENT_QUOTES) ?>?">×</a>
+                                               class="btn btn-outline-danger btn-sm js-confirm" data-msg="Remover <?= htmlspecialchars(($r[1] . ' ' . date('d/m', $dt)), ENT_QUOTES) ?>?<?= $e['tipo'] === 'troca' ? ' Remova também a folga de reposição, senão o feriado volta a ser pago como extra E a folga continua.' : '' ?>">×</a>
                                         </td>
                                     </tr>
                                 <?php endforeach; ?>

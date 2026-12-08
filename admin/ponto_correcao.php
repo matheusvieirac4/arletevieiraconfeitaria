@@ -194,7 +194,7 @@ $h = function ($v) { return htmlspecialchars((string) $v); };
                                     <span class="small"><?= ponto_dia_semana($l['w']) ?></span>
                                 </td>
                                 <td>
-                                    <?php if ($l['especial']): $ic = ['feriado' => '🎉', 'folga' => '🌴', 'abono' => '📝'][$l['especial']['tipo']] ?? '•'; ?>
+                                    <?php if ($l['especial']): $ic = ['feriado' => '🎉', 'folga' => '🌴', 'abono' => '📝', 'troca' => '🔁'][$l['especial']['tipo']] ?? '•'; ?>
                                         <span class="badge bg-info me-1"><?= $ic ?> <?= $h($l['especial']['descricao'] ?: ucfirst($l['especial']['tipo'])) ?></span>
                                     <?php endif; ?>
                                     <?php if (!$l['batidas']): ?><span class="small">—</span><?php endif; ?>

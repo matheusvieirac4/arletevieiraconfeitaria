@@ -381,6 +381,12 @@ function ponto_batida_excluir(PDO $pdo, int $id): void
  */
 function ponto_calc_dia(array $batidas, array $jornada, int $w, ?array $especial = null): array
 {
+    // Feriado TROCADO para esta pessoa: o dia vale como dia normal (jornada
+    // esperada comum, sem virar extra) — a folga foi para outra data. O badge
+    // continua aparecendo, mas o cálculo ignora o dia especial.
+    $especialExibir = $especial;
+    if ($especial !== null && ($especial['tipo'] ?? '') === 'troca') { $especial = null; }
+
     // Ordena por segurança.
     usort($batidas, function ($a, $b) { return strcmp($a['momento'], $b['momento']); });
     $bruto = 0; $pares = 0; $aberto = false; $inconsistente = false; $abertaDesde = null;
@@ -468,7 +474,7 @@ function ponto_calc_dia(array $batidas, array $jornada, int $w, ?array $especial
         'aberto'         => $aberto,
         'inconsistente'  => $inconsistente,
         'intervalo_min'  => $intervalo,
-        'especial'       => $especial,   // ['tipo','descricao'] ou null
+        'especial'       => $especialExibir,   // ['tipo','descricao'] ou null (troca = só exibição)
         'batidas'        => $batidas,
     ];
 }
@@ -672,11 +678,85 @@ function ponto_especiais_listar(PDO $pdo, int $ano): array
 function ponto_especial_salvar(PDO $pdo, string $data, ?int $colaboradorId, string $tipo, string $descricao): void
 {
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $data)) { throw new InvalidArgumentException('Data inválida.'); }
-    $tipos = ['feriado', 'folga', 'abono'];
+    $tipos = ['feriado', 'folga', 'abono'];   // 'troca' só via ponto_troca_feriado
     if (!in_array($tipo, $tipos, true)) { $tipo = 'feriado'; }
+    // Dois registros no mesmo dia/escopo deixam ambíguo qual vale — bloqueia.
+    $dup = $pdo->prepare("SELECT tipo FROM ponto_dias_especiais WHERE data = :d AND colaborador_id <=> :c LIMIT 1");
+    $dup->execute([':d' => $data, ':c' => $colaboradorId]);
+    if ($t = $dup->fetchColumn()) {
+        throw new InvalidArgumentException('Já existe um(a) ' . $t . ' em ' . date('d/m/Y', strtotime($data)) . ' para ' . ($colaboradorId ? 'essa pessoa' : 'todos') . '. Remova antes.');
+    }
     $pdo->prepare("INSERT INTO ponto_dias_especiais (data, colaborador_id, tipo, descricao)
                    VALUES (:d, :c, :t, :desc)")
         ->execute([':d' => $data, ':c' => $colaboradorId, ':t' => $tipo, ':desc' => trim($descricao) ?: null]);
+}
+
+/**
+ * Troca de feriado de UMA pessoa: ela trabalha no feriado como dia normal e
+ * folga em outra data. Grava os dois lados juntos para nunca pagar duas vezes
+ * (feriado trabalhado como extra + folga de reposição):
+ *   - no feriado: 'troca' pessoal -> dia normal (esperado comum; só o que passar
+ *     da jornada vira extra, como em qualquer dia);
+ *   - na folga:   'folga' pessoal -> esperado 0 (não é falta).
+ * Se já houver uma folga pessoal na data da folga, ela é reaproveitada.
+ */
+function ponto_troca_feriado(PDO $pdo, int $colab, string $feriado, string $folga): void
+{
+    if (!ponto_tem_especiais($pdo)) { throw new RuntimeException('Rode o ponto_setup.php primeiro.'); }
+    $re = '/^\d{4}-\d{2}-\d{2}$/';
+    if ($colab <= 0) { throw new InvalidArgumentException('Escolha a pessoa.'); }
+    if (!preg_match($re, $feriado) || !preg_match($re, $folga)) { throw new InvalidArgumentException('Datas inválidas.'); }
+    if ($feriado === $folga) { throw new InvalidArgumentException('A folga precisa ser em outro dia.'); }
+    $df = date('d/m', strtotime($feriado)); $dg = date('d/m', strtotime($folga));
+
+    $q = $pdo->prepare("SELECT id, tipo, descricao FROM ponto_dias_especiais WHERE data = :d AND colaborador_id <=> :c LIMIT 1");
+    $q->execute([':d' => $feriado, ':c' => null]);
+    $fer = $q->fetch(PDO::FETCH_ASSOC);
+    if (!$fer || $fer['tipo'] !== 'feriado') { throw new InvalidArgumentException("Não há feriado geral em $df."); }
+    $q->execute([':d' => $feriado, ':c' => $colab]);
+    if ($x = $q->fetch(PDO::FETCH_ASSOC)) { throw new InvalidArgumentException("Essa pessoa já tem um(a) {$x['tipo']} em $df. Remova antes."); }
+    $q->execute([':d' => $folga, ':c' => null]);
+    if ($x = $q->fetch(PDO::FETCH_ASSOC)) { throw new InvalidArgumentException("$dg já é {$x['tipo']} geral — escolha outro dia para a folga."); }
+    $q->execute([':d' => $folga, ':c' => $colab]);
+    $folgaExist = $q->fetch(PDO::FETCH_ASSOC);
+    if ($folgaExist && $folgaExist['tipo'] !== 'folga') { throw new InvalidArgumentException("Essa pessoa já tem um(a) {$folgaExist['tipo']} em $dg."); }
+
+    $nomeFer = $fer['descricao'] ?: 'feriado';
+    $pdo->beginTransaction();
+    try {
+        $pdo->prepare("INSERT INTO ponto_dias_especiais (data, colaborador_id, tipo, descricao) VALUES (:d, :c, 'troca', :desc)")
+            ->execute([':d' => $feriado, ':c' => $colab, ':desc' => mb_substr("$nomeFer — trocado pela folga de $dg", 0, 160)]);
+        $descFolga = mb_substr("Troca do feriado $df ($nomeFer)", 0, 160);
+        if ($folgaExist) {
+            $pdo->prepare("UPDATE ponto_dias_especiais SET descricao = :desc WHERE id = :id")
+                ->execute([':desc' => $descFolga, ':id' => $folgaExist['id']]);
+        } else {
+            $pdo->prepare("INSERT INTO ponto_dias_especiais (data, colaborador_id, tipo, descricao) VALUES (:d, :c, 'folga', :desc)")
+                ->execute([':d' => $folga, ':c' => $colab, ':desc' => $descFolga]);
+        }
+        $pdo->commit();
+    } catch (\Throwable $e) {
+        $pdo->rollBack();
+        throw $e;
+    }
+}
+
+/**
+ * Dias do resumo que indicam possível pagamento em dobro: feriado geral
+ * TRABALHADO (vira extra integral) no mesmo mês de uma folga pessoal (que
+ * pode ser a reposição dele). Devolve ['feriados' => [...], 'folgas' => [...]]
+ * ou null se não há risco.
+ */
+function ponto_alerta_duplo(array $resumo): ?array
+{
+    $fer = []; $fol = [];
+    foreach ($resumo['dias'] as $d) {
+        $e = $d['especial'] ?? null;
+        if (!$e || empty($d['fechado'])) { continue; }
+        if ($e['tipo'] === 'feriado' && empty($e['pessoal']) && $d['trabalhado_min'] > 0) { $fer[] = $d['data']; }
+        if ($e['tipo'] === 'folga' && !empty($e['pessoal'])) { $fol[] = $d['data']; }
+    }
+    return ($fer && $fol) ? ['feriados' => $fer, 'folgas' => $fol] : null;
 }
 
 function ponto_especial_excluir(PDO $pdo, int $id): void
@@ -804,7 +884,7 @@ function ponto_correcao_previa(PDO $pdo, array $pessoa, string $ini, string $fim
             $motivo = 'futuro';
         } elseif (!in_array($w, $semana, true)) {
             $motivo = 'dia da semana fora';
-        } elseif ($e && !empty($o['pular_especiais'])) {
+        } elseif ($e && $e['tipo'] !== 'troca' && !empty($o['pular_especiais'])) {
             $motivo = $e['tipo'] . ($e['descricao'] ? ': ' . $e['descricao'] : '');
         } elseif ($modo === 'todos') {
             $marcar = true;
