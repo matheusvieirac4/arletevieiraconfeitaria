@@ -735,6 +735,272 @@ function ponto_feriados_importar(PDO $pdo, int $ano): int
     return $n;
 }
 
+// ------------------- Correção em massa (por pessoa) -------------------------
+// Substitui as batidas de vários dias de uma vez por um horário padrão (ex.:
+// app/celular falhou no mês). Fluxo: prévia editável -> aplicar. Antes de
+// gravar, salva um backup JSON das batidas originais em admin/data/ponto_backups
+// — dá para restaurar pela própria tela. Generaliza o script único que foi
+// usado para a Larissa em set/2026.
+
+/** Máximo de dias numa correção (evita apagar um ano por engano). */
+const PONTO_CORRECAO_MAX_DIAS = 62;
+
+function ponto_correcao_dir(): string
+{
+    return __DIR__ . '/data/ponto_backups';
+}
+
+/** "HH:MM" válido (00:00–23:59)? */
+function ponto_hora_ok(string $h): bool
+{
+    return (bool) preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $h);
+}
+
+/**
+ * Prévia da correção: uma linha por dia do período, com as batidas atuais, se o
+ * dia entra por padrão ('marcar') e os horários sugeridos. Não grava nada.
+ *
+ * $o = [
+ *   'entrada','saida'              => 'HH:MM' (horário padrão),
+ *   'almoco_saida','almoco_volta'  => 'HH:MM' ou '' (sem batida de almoço),
+ *   'dias_semana'                  => int[] (0=dom..6=sáb),
+ *   'pular_especiais'              => bool (feriado/folga/abono ficam de fora),
+ *   'usar_previsto'                => bool (usa e_/s_ da jornada quando houver),
+ *   'modo'                         => 'problemas' | 'vazios' | 'todos',
+ * ]
+ */
+function ponto_correcao_previa(PDO $pdo, array $pessoa, string $ini, string $fim, array $o): array
+{
+    $colab = (int) $pessoa['id'];
+    $st = $pdo->prepare("SELECT id, data, momento, tipo, origem, observacao, criado_por
+                         FROM ponto_batidas
+                         WHERE colaborador_id = :c AND data BETWEEN :i AND :f
+                         ORDER BY momento ASC, id ASC");
+    $st->execute([':c' => $colab, ':i' => $ini, ':f' => $fim]);
+    $porDia = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $b) { $porDia[$b['data']][] = $b; }
+
+    // Dias especiais de todos os meses tocados pelo período.
+    $esp = [];
+    for ($m = substr($ini, 0, 7); $m <= substr($fim, 0, 7); $m = date('Y-m', strtotime("$m-01 +1 month"))) {
+        [$a, $mm] = array_map('intval', explode('-', $m));
+        $esp += ponto_especiais_mes($pdo, $colab, $a, $mm);
+    }
+
+    $hoje  = date('Y-m-d');
+    $modo  = in_array($o['modo'] ?? '', ['vazios', 'todos'], true) ? $o['modo'] : 'problemas';
+    $semana = array_map('intval', (array) ($o['dias_semana'] ?? []));
+    $linhas = [];
+    for ($data = $ini; $data <= $fim; $data = date('Y-m-d', strtotime("$data +1 day"))) {
+        $w   = (int) date('w', strtotime($data));
+        $bat = $porDia[$data] ?? [];
+        $e   = $esp[$data] ?? null;
+        $calc = ponto_calc_dia($bat, $pessoa, $w, $e);
+        // Entrada aberta HOJE = pessoa trabalhando, não é problema.
+        $problema = $bat && (!empty($calc['inconsistente']) || ($calc['aberto'] && $data !== $hoje));
+
+        $marcar = false; $motivo = '';
+        if ($data > $hoje) {
+            $motivo = 'futuro';
+        } elseif (!in_array($w, $semana, true)) {
+            $motivo = 'dia da semana fora';
+        } elseif ($e && !empty($o['pular_especiais'])) {
+            $motivo = $e['tipo'] . ($e['descricao'] ? ': ' . $e['descricao'] : '');
+        } elseif ($modo === 'todos') {
+            $marcar = true;
+        } elseif ($modo === 'vazios') {
+            $marcar = !$bat;
+            if (!$marcar) { $motivo = 'já tem batidas'; }
+        } else {
+            $marcar = !$bat || $problema;
+            if (!$marcar) { $motivo = 'batidas ok'; }
+        }
+
+        $suf = PONTO_DIAS_SUF[$w];
+        $ent = (string) ($o['entrada'] ?? '');
+        $sai = (string) ($o['saida'] ?? '');
+        if (!empty($o['usar_previsto']) && !empty($pessoa['e_' . $suf]) && !empty($pessoa['s_' . $suf])) {
+            $ent = $pessoa['e_' . $suf];
+            $sai = $pessoa['s_' . $suf];
+        }
+
+        $linhas[] = [
+            'data' => $data, 'w' => $w, 'batidas' => $bat, 'especial' => $e,
+            'problema' => $problema, 'futuro' => $data > $hoje,
+            'marcar' => $marcar, 'motivo' => $motivo,
+            'entrada' => $ent, 'saida' => $sai,
+            'almoco_saida' => (string) ($o['almoco_saida'] ?? ''),
+            'almoco_volta' => (string) ($o['almoco_volta'] ?? ''),
+        ];
+    }
+    return $linhas;
+}
+
+/** Valida os horários de um dia da correção. Devolve a lista de batidas [hora, tipo]. */
+function ponto_correcao_batidas_dia(string $data, array $h): array
+{
+    $e  = trim((string) ($h['entrada'] ?? ''));
+    $s  = trim((string) ($h['saida'] ?? ''));
+    $as = trim((string) ($h['almoco_saida'] ?? ''));
+    $av = trim((string) ($h['almoco_volta'] ?? ''));
+    $dd = date('d/m', strtotime($data));
+    if (!ponto_hora_ok($e) || !ponto_hora_ok($s)) { throw new InvalidArgumentException("$dd: entrada e saída são obrigatórias (HH:MM)."); }
+    if ($e >= $s) { throw new InvalidArgumentException("$dd: a saída precisa ser depois da entrada."); }
+    if (($as === '') !== ($av === '')) { throw new InvalidArgumentException("$dd: preencha a saída E a volta do almoço (ou deixe as duas vazias)."); }
+    if ($as === '') {
+        return [[$e, 'entrada'], [$s, 'saida']];
+    }
+    if (!ponto_hora_ok($as) || !ponto_hora_ok($av)) { throw new InvalidArgumentException("$dd: horário de almoço inválido."); }
+    if (!($e < $as && $as < $av && $av < $s)) { throw new InvalidArgumentException("$dd: a ordem precisa ser entrada < saída almoço < volta almoço < saída."); }
+    return [[$e, 'entrada'], [$as, 'saida'], [$av, 'entrada'], [$s, 'saida']];
+}
+
+/** Grava o backup JSON das batidas de uns dias. Lança se não conseguir (nada é alterado). */
+function ponto_correcao_backup(PDO $pdo, int $colab, array $datas, string $autor, string $motivo): string
+{
+    $dir = ponto_correcao_dir();
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true)) {
+        throw new RuntimeException('Não consegui criar a pasta de backup (admin/data/ponto_backups). Nada foi alterado.');
+    }
+    $in = implode(',', array_fill(0, count($datas), '?'));
+    $st = $pdo->prepare("SELECT data, momento, tipo, origem, observacao, criado_por
+                         FROM ponto_batidas WHERE colaborador_id = ? AND data IN ($in)
+                         ORDER BY momento ASC, id ASC");
+    $st->execute(array_merge([$colab], array_values($datas)));
+    $nome = $pdo->prepare("SELECT nome FROM estoque_colaboradores WHERE id = ?");
+    $nome->execute([$colab]);
+
+    $arq = sprintf('backup_ponto_%d_%s_%s.json', $colab, date('Ymd_His'), bin2hex(random_bytes(3)));
+    $conteudo = [
+        'colaborador_id' => $colab,
+        'nome'           => (string) $nome->fetchColumn(),
+        'em'             => date('Y-m-d H:i:s'),
+        'autor'          => $autor,
+        'motivo'         => $motivo,
+        'dias'           => array_values($datas),
+        'batidas'        => $st->fetchAll(PDO::FETCH_ASSOC),
+    ];
+    $ok = @file_put_contents($dir . '/' . $arq, json_encode($conteudo, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+    if ($ok === false) { throw new RuntimeException('Não consegui gravar o backup. Nada foi alterado.'); }
+    return $arq;
+}
+
+/**
+ * Aplica a correção: para cada dia, APAGA as batidas existentes e grava as
+ * novas (origem admin). Tudo numa transação, com backup antes.
+ * $dias = data => ['entrada','saida','almoco_saida','almoco_volta'].
+ * Devolve ['dias' => n, 'batidas' => n, 'backup' => arquivo].
+ */
+function ponto_correcao_aplicar(PDO $pdo, int $colab, array $dias, string $obs, string $autor): array
+{
+    if ($colab <= 0) { throw new InvalidArgumentException('Pessoa inválida.'); }
+    if (!$dias)      { throw new InvalidArgumentException('Nenhum dia marcado.'); }
+    if (count($dias) > PONTO_CORRECAO_MAX_DIAS) { throw new InvalidArgumentException('Período grande demais (máx. ' . PONTO_CORRECAO_MAX_DIAS . ' dias).'); }
+
+    $hoje = date('Y-m-d');
+    $plano = [];
+    foreach ($dias as $data => $h) {
+        $data = (string) $data;
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $data) || !strtotime($data)) { throw new InvalidArgumentException('Data inválida: ' . $data); }
+        if ($data > $hoje) { throw new InvalidArgumentException('Não dá para lançar ponto em dia futuro (' . date('d/m', strtotime($data)) . ').'); }
+        $plano[$data] = ponto_correcao_batidas_dia($data, (array) $h);
+    }
+    ksort($plano);
+
+    $obs = trim($obs) !== '' ? mb_substr(trim($obs), 0, 255) : 'correção em massa';
+    $backup = ponto_correcao_backup($pdo, $colab, array_keys($plano), $autor, $obs);
+
+    $n = 0;
+    try {
+        $pdo->beginTransaction();
+        $del = $pdo->prepare("DELETE FROM ponto_batidas WHERE colaborador_id = :c AND data = :d");
+        foreach ($plano as $data => $batidas) {
+            $del->execute([':c' => $colab, ':d' => $data]);
+            foreach ($batidas as [$hora, $tipo]) {
+                ponto_batida_salvar($pdo, ['colaborador_id' => $colab, 'data' => $data, 'hora' => $hora,
+                                           'tipo' => $tipo, 'observacao' => $obs], $autor);
+                $n++;
+            }
+        }
+        $pdo->commit();
+    } catch (\Throwable $e) {
+        if ($pdo->inTransaction()) { $pdo->rollBack(); }
+        throw $e;
+    }
+    return ['dias' => count($plano), 'batidas' => $n, 'backup' => $backup];
+}
+
+/** Backups de correção (mais recentes primeiro). $colab = 0 -> de todos. */
+function ponto_correcao_backups(int $colab = 0, int $limite = 15): array
+{
+    $dir = ponto_correcao_dir();
+    if (!is_dir($dir)) { return []; }
+    $pad = $colab > 0 ? "backup_ponto_{$colab}_*.json" : 'backup_ponto_*.json';
+    $arqs = glob($dir . '/' . $pad) ?: [];
+    rsort($arqs);   // nome tem AAAAMMDD_HHMMSS -> ordem cronológica
+    $out = [];
+    foreach (array_slice($arqs, 0, $limite) as $f) {
+        $j = json_decode((string) @file_get_contents($f), true);
+        if (!is_array($j)) { continue; }
+        $dias = (array) ($j['dias'] ?? []);
+        $out[] = [
+            'arquivo'     => basename($f),
+            'nome'        => (string) ($j['nome'] ?? ''),
+            'em'          => (string) ($j['em'] ?? ''),
+            'autor'       => (string) ($j['autor'] ?? ''),
+            'motivo'      => (string) ($j['motivo'] ?? ''),
+            'n_dias'      => count($dias),
+            'de'          => $dias ? min($dias) : '',
+            'ate'         => $dias ? max($dias) : '',
+            'n_batidas'   => count((array) ($j['batidas'] ?? [])),
+            'restaurado'  => (string) ($j['restaurado_em'] ?? ''),
+        ];
+    }
+    return $out;
+}
+
+/**
+ * Desfaz uma correção: devolve os dias do backup ao estado original (apaga o
+ * que há neles hoje e reinsere as batidas salvas). Antes, faz backup do estado
+ * atual — então restaurar também pode ser desfeito.
+ */
+function ponto_correcao_restaurar(PDO $pdo, string $arquivo, string $autor): array
+{
+    if (!preg_match('/^backup_ponto_\d+_\d{8}_\d{6}_[0-9a-f]+\.json$/', $arquivo)) { throw new InvalidArgumentException('Backup inválido.'); }
+    $path = ponto_correcao_dir() . '/' . $arquivo;
+    $j = is_file($path) ? json_decode((string) file_get_contents($path), true) : null;
+    if (!is_array($j) || empty($j['colaborador_id']) || empty($j['dias'])) { throw new RuntimeException('Backup não encontrado ou corrompido.'); }
+
+    $colab = (int) $j['colaborador_id'];
+    $datas = array_values(array_filter((array) $j['dias'], function ($d) { return (bool) preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $d); }));
+    $novo  = ponto_correcao_backup($pdo, $colab, $datas, $autor, 'antes de restaurar ' . $arquivo);
+
+    try {
+        $pdo->beginTransaction();
+        $del = $pdo->prepare("DELETE FROM ponto_batidas WHERE colaborador_id = :c AND data = :d");
+        foreach ($datas as $d) { $del->execute([':c' => $colab, ':d' => $d]); }
+        $ins = $pdo->prepare("INSERT INTO ponto_batidas (colaborador_id, data, momento, tipo, origem, observacao, criado_por)
+                              VALUES (:c, :d, :m, :t, :o, :obs, :p)");
+        foreach ((array) ($j['batidas'] ?? []) as $b) {
+            if (!in_array($b['data'] ?? '', $datas, true)) { continue; }
+            $ins->execute([
+                ':c' => $colab, ':d' => $b['data'], ':m' => $b['momento'],
+                ':t' => $b['tipo'] === 'saida' ? 'saida' : 'entrada',
+                ':o' => $b['origem'] === 'admin' ? 'admin' : 'kiosk',
+                ':obs' => $b['observacao'] ?? null, ':p' => $b['criado_por'] ?? null,
+            ]);
+        }
+        $pdo->commit();
+    } catch (\Throwable $e) {
+        if ($pdo->inTransaction()) { $pdo->rollBack(); }
+        throw $e;
+    }
+    $j['restaurado_em'] = date('Y-m-d H:i:s');
+    $j['restaurado_por'] = $autor;
+    @file_put_contents($path, json_encode($j, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+    return ['colaborador_id' => $colab, 'dias' => count($datas), 'de' => min($datas), 'backup' => $novo];
+}
+
 // ------------------- Formatação --------------------------------------------
 
 /** Minutos -> "8h30" (ou "8h" / "0h"). */

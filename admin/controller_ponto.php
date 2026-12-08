@@ -55,6 +55,36 @@ if ($acao === 'batida_excluir') {
     }
 }
 
+// ---- Correção em massa: aplicar ----
+if ($acao === 'correcao_aplicar' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $id   = (int) ($_POST['colaborador_id'] ?? 0);
+    $dias = [];
+    foreach ((array) ($_POST['dias'] ?? []) as $data => $h) {
+        if (!empty($h['on'])) { $dias[(string) $data] = $h; }
+    }
+    $voltaErro = 'ponto_correcao.php?id=' . $id;
+    try {
+        $r = ponto_correcao_aplicar($pdo, $id, $dias, (string) ($_POST['observacao'] ?? ''), ponto_autor());
+        $mes = substr((string) array_key_first($dias), 0, 7);
+        ponto_redirect('success', "Correção aplicada: {$r['dias']} dia(s), {$r['batidas']} batida(s). Backup: {$r['backup']}",
+                       'ponto_funcionario.php?id=' . $id . '&mes=' . urlencode($mes));
+    } catch (\Throwable $e) {
+        ponto_redirect('danger', 'Correção NÃO aplicada: ' . $e->getMessage(), $voltaErro);
+    }
+}
+
+// ---- Correção em massa: desfazer (restaurar backup) ----
+if ($acao === 'correcao_restaurar' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $arq = (string) ($_POST['arquivo'] ?? '');
+    try {
+        $r = ponto_correcao_restaurar($pdo, $arq, ponto_autor());
+        ponto_redirect('success', "Restaurado: {$r['dias']} dia(s) voltaram ao que eram antes da correção.",
+                       'ponto_funcionario.php?id=' . $r['colaborador_id'] . '&mes=' . substr($r['de'], 0, 7));
+    } catch (\Throwable $e) {
+        ponto_redirect('danger', 'Falha ao restaurar: ' . $e->getMessage(), 'ponto_correcao.php');
+    }
+}
+
 // ---- Feriados / folgas: adicionar ----
 if ($acao === 'especial_salvar' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $data  = (string) ($_POST['data'] ?? '');

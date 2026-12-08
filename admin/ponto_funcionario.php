@@ -43,7 +43,10 @@ require __DIR__ . '/_header.php';
                 </h1>
                 <div class="text-muted"><?= htmlspecialchars($mesLabel) ?></div>
             </div>
-            <a href="ponto.php?mes=<?= htmlspecialchars($mesRef) ?>" class="btn btn-outline-secondary btn-sm">&larr; Todos</a>
+            <div class="d-flex gap-2">
+                <a href="ponto_correcao.php?id=<?= $id ?>&mes=<?= htmlspecialchars($mesRef) ?>" class="btn btn-outline-primary btn-sm">Corrigir em massa</a>
+                <a href="ponto.php?mes=<?= htmlspecialchars($mesRef) ?>" class="btn btn-outline-secondary btn-sm">&larr; Todos</a>
+            </div>
         </div>
 
         <div class="d-flex align-items-center gap-2 mb-4">
